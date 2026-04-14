@@ -42,6 +42,23 @@ npm run check-links
 
 从 `SKILL.md` 出发，递归检测所有内部 Markdown 链接是否存在对应文件。不检查外部链接（http/https）。发现死链时以非零退出码退出并打印详细报告，可用于 CI 检查。
 
+### update-from-wiki
+
+```bash
+npm run update-from-wiki
+```
+
+遍历所有包含诡秘百科来源链接的词条，从 [诡秘之主 Fandom Wiki](https://lordofthemysteries.fandom.com/zh/) 获取最新 wikitext 并转换为 Markdown 覆盖本地文件。会自动保留 `## 起点百科补充` 等额外手工内容。
+
+常用选项：
+
+| 选项 | 说明 |
+|------|------|
+| `--dry-run` | 仅预览，不写入文件 |
+| `--limit N` | 只处理前 N 个词条 |
+| `--file 路径` | 只处理指定文件（如 `角色/A先生.md`） |
+| `--delay ms` | 请求间隔毫秒（默认 500） |
+
 ## 编辑规范
 
 - 每个词条是一个独立的 `.md` 文件，放在对应分类目录下。

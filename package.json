@@ -5,7 +5,9 @@
   "description": "诡秘之主世界观知识库 SKILL — 含合并导出与死链检测工具",
   "scripts": {
     "merge-by-category": "tsx scripts/merge-by-category.ts",
-    "check-links": "tsx scripts/check-links.ts"
+    "check-links": "tsx scripts/check-links.ts",
+    "update-from-wiki": "tsx scripts/update-from-wiki.ts",
+    "update-one": "tsx scripts/update-from-wiki.ts --file 途径/猎人途径.md"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -13,5 +15,8 @@
     "typescript": "^5.7.0"
   },
   "author": "",
-  "license": "ISC"
+  "license": "ISC",
+  "dependencies": {
+    "opencc-js": "^1.0.5"
+  }
 }
