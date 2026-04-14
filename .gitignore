@@ -1,3 +1,4 @@
 scratch
-scripts
 .idea
+node_modules
+output

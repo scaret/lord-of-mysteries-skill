@@ -1,0 +1,17 @@
+{
+  "name": "lord-of-mysteries-skill",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "诡秘之主世界观知识库 SKILL — 含合并导出与死链检测工具",
+  "scripts": {
+    "merge-by-category": "tsx scripts/merge-by-category.ts",
+    "check-links": "tsx scripts/check-links.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  },
+  "author": "",
+  "license": "ISC"
+}
