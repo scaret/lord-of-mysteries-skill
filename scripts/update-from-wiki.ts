@@ -23,6 +23,8 @@ const CONTENT_DIRS = [
   "种族",
 ];
 
+const MAX_FILE_SIZE = 20 * 1024; // 20 KB
+
 const t2s = OpenCC.Converter({ from: "tw", to: "cn" });
 
 const WIKI_SOURCE_RE =
@@ -49,12 +51,20 @@ function buildIndex(): EntryIndex {
   for (const dir of CONTENT_DIRS) {
     const dirPath = path.join(ROOT, dir);
     if (!fs.existsSync(dirPath)) continue;
-    for (const file of fs.readdirSync(dirPath)) {
-      if (!file.endsWith(".md") || file === "_index.md") continue;
-      const name = file.slice(0, -3);
-      const rel = path.join(dir, file);
-      exact.set(name, rel);
-      normalized.set(normalize(name), rel);
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith(".md") && entry.name !== "_index.md") {
+        const name = entry.name.slice(0, -3);
+        const rel = path.join(dir, entry.name);
+        exact.set(name, rel);
+        normalized.set(normalize(name), rel);
+      } else if (entry.isDirectory()) {
+        const indexPath = path.join(dirPath, entry.name, "_index.md");
+        if (fs.existsSync(indexPath)) {
+          const rel = path.join(dir, entry.name, "_index.md");
+          exact.set(entry.name, rel);
+          normalized.set(normalize(entry.name), rel);
+        }
+      }
     }
   }
   return { exact, normalized };
@@ -68,25 +78,35 @@ interface EntryInfo {
   extraSections: string;
 }
 
+function tryReadEntry(filePath: string): EntryInfo | null {
+  const content = fs.readFileSync(filePath, "utf-8");
+  const match = content.match(WIKI_SOURCE_RE);
+  if (!match) return null;
+  const extraIdx = content.indexOf("\n## 起点百科补充");
+  return {
+    filePath,
+    wikiUrl: match[1],
+    extraSections: extraIdx !== -1 ? content.slice(extraIdx + 1) : "",
+  };
+}
+
 function discoverEntries(): EntryInfo[] {
   const entries: EntryInfo[] = [];
 
   for (const dir of CONTENT_DIRS) {
     const dirPath = path.join(ROOT, dir);
     if (!fs.existsSync(dirPath)) continue;
-    for (const file of fs.readdirSync(dirPath)) {
-      if (!file.endsWith(".md") || file === "_index.md") continue;
-      const filePath = path.join(dirPath, file);
-      const content = fs.readFileSync(filePath, "utf-8");
-      const match = content.match(WIKI_SOURCE_RE);
-      if (!match) continue;
-
-      const extraIdx = content.indexOf("\n## 起点百科补充");
-      entries.push({
-        filePath,
-        wikiUrl: match[1],
-        extraSections: extraIdx !== -1 ? content.slice(extraIdx + 1) : "",
-      });
+    for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (item.isFile() && item.name.endsWith(".md") && item.name !== "_index.md") {
+        const info = tryReadEntry(path.join(dirPath, item.name));
+        if (info) entries.push(info);
+      } else if (item.isDirectory()) {
+        const indexPath = path.join(dirPath, item.name, "_index.md");
+        if (fs.existsSync(indexPath)) {
+          const info = tryReadEntry(indexPath);
+          if (info) entries.push(info);
+        }
+      }
     }
   }
   return entries;
@@ -480,6 +500,199 @@ function resolveLink(
   return `[${display}](${relPath})`;
 }
 
+// ─── File splitting ──────────────────────────────────────────────────────
+
+interface SplitSection {
+  filename: string;
+  content: string;
+}
+
+interface SplitResult {
+  indexContent: string;
+  sections: SplitSection[];
+}
+
+function splitByHeadingLevel(
+  text: string,
+  level: number,
+): Array<{ heading: string; content: string }> {
+  const prefix = "#".repeat(level) + " ";
+  const results: Array<{ heading: string; content: string }> = [];
+  const lines = text.split("\n");
+  let heading = "";
+  let buf: string[] = [];
+
+  for (const line of lines) {
+    if (line.startsWith(prefix) && (line.length === prefix.length || line[prefix.length] !== "#")) {
+      if (heading || buf.length > 0) {
+        results.push({ heading, content: buf.join("\n") });
+      }
+      heading = line.slice(prefix.length).trim();
+      buf = [];
+    } else {
+      buf.push(line);
+    }
+  }
+  if (heading || buf.length > 0) {
+    results.push({ heading, content: buf.join("\n") });
+  }
+  return results;
+}
+
+function stripMarkdownLinks(text: string): string {
+  return text.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1");
+}
+
+function sanitizeFilename(heading: string): string {
+  let clean = stripMarkdownLinks(heading);
+  return clean.replace(/[\/\\:*?<>|\[\]()]/g, "_").trim();
+}
+
+function buildFullContent(
+  markdown: string,
+  wikiUrl: string,
+  extraSections: string,
+): string {
+  let content = markdown + "\n\n    1. 参考资料\n\n---\n\n";
+  content += `来源：[诡秘之主Wiki](${wikiUrl})\n`;
+  if (extraSections) content += "\n" + extraSections;
+  return content;
+}
+
+function splitContent(
+  markdown: string,
+  wikiUrl: string,
+  extraSections: string,
+): SplitResult {
+  const titleMatch = markdown.match(/^# [^#].+$/m);
+  const titleLine = titleMatch ? titleMatch[0] : "";
+  const afterTitle = titleMatch
+    ? markdown.slice(markdown.indexOf(titleLine) + titleLine.length)
+    : markdown;
+
+  const h2Parts = splitByHeadingLevel(afterTitle, 2);
+  const intro = h2Parts.length > 0 && !h2Parts[0].heading ? h2Parts[0].content.trim() : "";
+
+  const fileSections: SplitSection[] = [];
+  const tocLines: string[] = [];
+
+  for (const part of h2Parts) {
+    if (!part.heading) continue;
+
+    const fullSection = `## ${part.heading}\n${part.content}`;
+    const cleanH2 = stripMarkdownLinks(part.heading);
+    if (Buffer.byteLength(fullSection, "utf-8") <= MAX_FILE_SIZE) {
+      const fname = sanitizeFilename(part.heading);
+      fileSections.push({ filename: fname, content: fullSection.trim() });
+      tocLines.push(`- [${cleanH2}](${fname}.md)`);
+    } else {
+      const h3Parts = splitByHeadingLevel(part.content, 3);
+      const hasH3Children = h3Parts.some((p) => p.heading);
+
+      if (!hasH3Children) {
+        const fname = sanitizeFilename(part.heading);
+        fileSections.push({ filename: fname, content: fullSection.trim() });
+        tocLines.push(`- [${cleanH2}](${fname}.md)`);
+        console.warn(`  ⚠ 章节"${cleanH2}"无 h3 子标题，无法进一步拆分`);
+      } else {
+        const h2Intro = h3Parts.length > 0 && !h3Parts[0].heading
+          ? h3Parts[0].content.trim()
+          : "";
+
+        tocLines.push(`### ${cleanH2}`);
+        if (h2Intro) tocLines.push("", h2Intro);
+        tocLines.push("");
+
+        for (const h3 of h3Parts) {
+          if (!h3.heading) continue;
+          const cleanH3 = stripMarkdownLinks(h3.heading);
+          const fname = sanitizeFilename(h3.heading);
+          const h3Content = `### ${h3.heading}\n${h3.content}`.trim();
+          fileSections.push({ filename: fname, content: h3Content });
+          tocLines.push(`- [${cleanH3}](${fname}.md)`);
+
+          if (Buffer.byteLength(h3Content, "utf-8") > MAX_FILE_SIZE) {
+            console.warn(`  ⚠ 章节"${cleanH3}"仍超过 20KB`);
+          }
+        }
+      }
+    }
+  }
+
+  let indexContent = titleLine + "\n\n";
+  if (intro) indexContent += intro + "\n\n";
+  indexContent += "## 目录\n\n" + tocLines.join("\n") + "\n";
+  indexContent += "\n    1. 参考资料\n\n---\n\n";
+  indexContent += `来源：[诡秘之主Wiki](${wikiUrl})\n`;
+  if (extraSections) indexContent += "\n" + extraSections;
+
+  return { indexContent, sections: fileSections };
+}
+
+function adjustRelativeLinks(content: string): string {
+  return content.replace(
+    /\]\(([^)]+)\)/g,
+    (match, href: string) => {
+      if (/^(?:https?:|mailto:|#)/.test(href)) return match;
+      return `](../${href})`;
+    },
+  );
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function walkMdFiles(dirPath: string, cb: (p: string) => void): void {
+  if (!fs.existsSync(dirPath)) return;
+  for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, item.name);
+    if (item.isDirectory()) {
+      walkMdFiles(full, cb);
+    } else if (item.isFile() && item.name.endsWith(".md")) {
+      cb(full);
+    }
+  }
+}
+
+function updateCrossReferences(
+  entryName: string,
+  contentDir: string,
+  toFolder: boolean,
+): void {
+  const oldSuffix = toFolder ? `${entryName}.md` : `${entryName}/_index.md`;
+  const newSuffix = toFolder ? `${entryName}/_index.md` : `${entryName}.md`;
+  const oldAbsPath = path.join(ROOT, contentDir, oldSuffix);
+
+  function processFile(filePath: string): void {
+    const fileDir = path.dirname(filePath);
+    let content = fs.readFileSync(filePath, "utf-8");
+    let changed = false;
+    content = content.replace(
+      /\[([^\]]*)\]\(([^)]+)\)/g,
+      (match, label: string, href: string) => {
+        if (/^(?:https?:|mailto:|#)/.test(href)) return match;
+        const hrefPath = href.split("#")[0];
+        if (!hrefPath) return match;
+        const resolved = path.resolve(fileDir, decodeURIComponent(hrefPath));
+        if (resolved === oldAbsPath) {
+          changed = true;
+          const newHref = href.replace(hrefPath, hrefPath.slice(0, -oldSuffix.length) + newSuffix);
+          return `[${label}](${newHref})`;
+        }
+        return match;
+      },
+    );
+    if (changed) fs.writeFileSync(filePath, content, "utf-8");
+  }
+
+  for (const dir of CONTENT_DIRS) {
+    walkMdFiles(path.join(ROOT, dir), processFile);
+  }
+  const parentIndex = path.join(ROOT, contentDir, "_index.md");
+  if (fs.existsSync(parentIndex)) processFile(parentIndex);
+}
+
 // ─── CLI ─────────────────────────────────────────────────────────────────
 
 function parseArgs() {
@@ -521,7 +734,10 @@ async function main() {
 
   if (fileFilter) {
     const abs = path.resolve(ROOT, fileFilter);
-    entries = entries.filter((e) => e.filePath === abs);
+    const asIndex = abs.replace(/\.md$/, "/_index.md");
+    entries = entries.filter(
+      (e) => e.filePath === abs || e.filePath === asIndex,
+    );
     console.log(`（筛选文件：${fileFilter}，匹配 ${entries.length} 个）`);
   }
 
@@ -540,10 +756,15 @@ async function main() {
   for (let n = 0; n < entries.length; n++) {
     const entry = entries[n];
     const relPath = path.relative(ROOT, entry.filePath);
-    const title = path.basename(entry.filePath, ".md");
-    process.stdout.write(
-      `[${n + 1}/${entries.length}] ${relPath} ... `,
-    );
+    const isSplitEntry = path.basename(entry.filePath) === "_index.md";
+    const title = isSplitEntry
+      ? path.basename(path.dirname(entry.filePath))
+      : path.basename(entry.filePath, ".md");
+    const contentDir = isSplitEntry
+      ? path.relative(ROOT, path.dirname(path.dirname(entry.filePath)))
+      : path.relative(ROOT, path.dirname(entry.filePath));
+
+    process.stdout.write(`[${n + 1}/${entries.length}] ${relPath} ... `);
 
     try {
       const wikitext = await fetchWikitext(entry.wikiUrl);
@@ -554,27 +775,121 @@ async function main() {
       }
 
       const markdown = wikitextToMarkdown(wikitext, title, entry.filePath, idx);
+      const fullContent = buildFullContent(markdown, entry.wikiUrl, entry.extraSections);
+      const needsSplit = Buffer.byteLength(fullContent, "utf-8") > MAX_FILE_SIZE;
 
-      let content = markdown + "\n\n    1. 参考资料\n\n---\n\n";
-      content += `来源：[诡秘之主Wiki](${entry.wikiUrl})\n`;
+      if (needsSplit) {
+        const splitFilePath = isSplitEntry
+          ? entry.filePath
+          : path.join(path.dirname(entry.filePath), title, "_index.md");
+        const splitMarkdown = isSplitEntry
+          ? markdown
+          : wikitextToMarkdown(wikitext, title, splitFilePath, idx);
 
-      if (entry.extraSections) {
-        content += "\n" + entry.extraSections;
-      }
+        let extra = entry.extraSections;
+        if (!isSplitEntry && extra) extra = adjustRelativeLinks(extra);
 
-      const oldContent = fs.readFileSync(entry.filePath, "utf-8");
-      const isChanged = oldContent !== content;
+        const result = splitContent(splitMarkdown, entry.wikiUrl, extra);
+        const entryDir = path.dirname(splitFilePath);
 
-      if (!dryRun && isChanged) {
-        fs.writeFileSync(entry.filePath, content, "utf-8");
-      }
+        const newFiles = new Map<string, string>();
+        for (const sec of result.sections) {
+          newFiles.set(sec.filename + ".md", sec.content);
+        }
 
-      if (isChanged) {
-        console.log("✅ 已更新");
+        let isChanged = false;
+
+        if (isSplitEntry) {
+          const oldIndex = fs.readFileSync(entry.filePath, "utf-8");
+          if (oldIndex !== result.indexContent) isChanged = true;
+
+          if (!isChanged) {
+            const existingFiles = new Set(
+              fs.readdirSync(entryDir).filter((f) => f.endsWith(".md") && f !== "_index.md"),
+            );
+            if (existingFiles.size !== newFiles.size) {
+              isChanged = true;
+            } else {
+              for (const [fname, content] of newFiles) {
+                if (!existingFiles.has(fname)) { isChanged = true; break; }
+                const old = fs.readFileSync(path.join(entryDir, fname), "utf-8");
+                if (old !== content) { isChanged = true; break; }
+              }
+            }
+          }
+        } else {
+          isChanged = true;
+        }
+
+        if (isChanged) {
+          if (!dryRun) {
+            fs.mkdirSync(entryDir, { recursive: true });
+            fs.writeFileSync(path.join(entryDir, "_index.md"), result.indexContent, "utf-8");
+
+            for (const [secFile, content] of newFiles) {
+              fs.writeFileSync(path.join(entryDir, secFile), content, "utf-8");
+            }
+
+            if (isSplitEntry) {
+              for (const file of fs.readdirSync(entryDir)) {
+                if (file === "_index.md" || !file.endsWith(".md")) continue;
+                if (!newFiles.has(file)) {
+                  fs.unlinkSync(path.join(entryDir, file));
+                  console.log(`  🗑 删除孤立文件：${file}`);
+                }
+              }
+            }
+
+            if (!isSplitEntry && fs.existsSync(entry.filePath)) {
+              fs.unlinkSync(entry.filePath);
+              updateCrossReferences(title, contentDir, true);
+            }
+          }
+
+          if (isSplitEntry) {
+            console.log(`✅ 已更新（${result.sections.length} 个子文件）`);
+          } else {
+            console.log(`✅ 已拆分为 ${result.sections.length} 个子文件`);
+          }
+          changed++;
+        } else {
+          console.log("— 无变化");
+          unchanged++;
+        }
+      } else if (isSplitEntry) {
+        const singleFilePath = path.join(ROOT, contentDir, title + ".md");
+        let extra = entry.extraSections;
+        if (extra) extra = adjustRelativeLinks(extra).replace(/\.\.\//g, (m) => {
+          return m;
+        });
+        const singleMarkdown = wikitextToMarkdown(wikitext, title, singleFilePath, idx);
+        const singleContent = buildFullContent(singleMarkdown, entry.wikiUrl,
+          entry.extraSections ? adjustRelativeLinks(entry.extraSections)
+            .replace(/\]\(\.\.\//g, "](") : "");
+
+        if (!dryRun) {
+          fs.writeFileSync(singleFilePath, singleContent, "utf-8");
+          fs.rmSync(path.dirname(entry.filePath), { recursive: true });
+          updateCrossReferences(title, contentDir, false);
+        }
+
+        console.log("✅ 已合并回单文件");
         changed++;
       } else {
-        console.log("— 无变化");
-        unchanged++;
+        const oldContent = fs.readFileSync(entry.filePath, "utf-8");
+        const isChanged = oldContent !== fullContent;
+
+        if (!dryRun && isChanged) {
+          fs.writeFileSync(entry.filePath, fullContent, "utf-8");
+        }
+
+        if (isChanged) {
+          console.log("✅ 已更新");
+          changed++;
+        } else {
+          console.log("— 无变化");
+          unchanged++;
+        }
       }
     } catch (err) {
       console.log(`❌ ${(err as Error).message}`);

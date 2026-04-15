@@ -5,6 +5,16 @@ const ROOT = path.resolve(import.meta.dirname, "..");
 const SKILL_PATH = path.join(ROOT, "SKILL.md");
 const OUTPUT_DIR = path.join(ROOT, "output");
 
+const CONTENT_DIRS = [
+  "途径",
+  "神祇",
+  "角色",
+  "势力与组织",
+  "物品",
+  "世界观",
+  "种族",
+];
+
 const LINK_RE = /\[([^\]]+)\]\(([^)]+\.md)\)/g;
 
 function readFileIfExists(filePath: string): string | null {
@@ -25,13 +35,46 @@ function stripFrontmatter(md: string): string {
   return md;
 }
 
-interface CategoryEntry {
-  label: string;
-  href: string;
+function normalize(s: string): string {
+  return s.replace(/[.·．]/g, "·");
 }
 
-function parseCategories(markdown: string): Map<string, CategoryEntry[]> {
-  const categories = new Map<string, CategoryEntry[]>();
+// ─── Entry index (name → file path) ─────────────────────────────────────
+
+function buildFileIndex(): {
+  exact: Map<string, string>;
+  normalized: Map<string, string>;
+} {
+  const exact = new Map<string, string>();
+  const normalized = new Map<string, string>();
+
+  for (const dir of CONTENT_DIRS) {
+    const dirPath = path.join(ROOT, dir);
+    if (!fs.existsSync(dirPath)) continue;
+    for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
+      if (item.isFile() && item.name.endsWith(".md") && item.name !== "_index.md") {
+        const name = item.name.slice(0, -3);
+        exact.set(name, path.join(dir, item.name));
+        normalized.set(normalize(name), path.join(dir, item.name));
+      } else if (item.isDirectory()) {
+        const indexPath = path.join(dirPath, item.name, "_index.md");
+        if (fs.existsSync(indexPath)) {
+          const rel = path.join(dir, item.name, "_index.md");
+          exact.set(item.name, rel);
+          normalized.set(normalize(item.name), rel);
+        }
+      }
+    }
+  }
+  return { exact, normalized };
+}
+
+// ─── Parse SKILL.md (plain-text list) ────────────────────────────────────
+
+function parseCategories(
+  markdown: string,
+): Map<string, string[]> {
+  const categories = new Map<string, string[]>();
   let currentCategory = "";
 
   for (const line of markdown.split("\n")) {
@@ -46,20 +89,38 @@ function parseCategories(markdown: string): Map<string, CategoryEntry[]> {
 
     if (!currentCategory) continue;
 
-    const linkMatch = line.match(/\[([^\]]+)\]\(([^)]+\.md)\)/);
-    if (linkMatch) {
-      const href = linkMatch[2];
-      if (!href.startsWith("http")) {
-        categories.get(currentCategory)!.push({
-          label: linkMatch[1],
-          href,
-        });
-      }
+    const itemMatch = line.match(/^- (.+)/);
+    if (itemMatch) {
+      categories.get(currentCategory)!.push(itemMatch[1].trim());
     }
   }
 
   return categories;
 }
+
+// ─── Read entry content (handles split entries) ──────────────────────────
+
+function readEntryContent(filePath: string): string | null {
+  const content = readFileIfExists(filePath);
+  if (!content) return null;
+
+  if (path.basename(filePath) !== "_index.md") return content;
+
+  const dir = path.dirname(filePath);
+  const parts = [content];
+
+  for (const match of content.matchAll(LINK_RE)) {
+    const href = match[2];
+    if (href.startsWith("http")) continue;
+    const subPath = path.resolve(dir, href);
+    const subContent = readFileIfExists(subPath);
+    if (subContent) parts.push(subContent);
+  }
+
+  return parts.join("\n\n");
+}
+
+// ─── Main ────────────────────────────────────────────────────────────────
 
 function main() {
   if (fs.existsSync(OUTPUT_DIR)) {
@@ -71,20 +132,29 @@ function main() {
   console.log("读取 SKILL.md …");
   const skillContent = fs.readFileSync(SKILL_PATH, "utf-8");
   const categories = parseCategories(skillContent);
-  console.log(`发现 ${categories.size} 个分类\n`);
+  console.log(`发现 ${categories.size} 个分类`);
 
-  for (const [category, entries] of categories) {
+  const index = buildFileIndex();
+  console.log(`已建立文件索引：${index.exact.size} 个词条\n`);
+
+  for (const [category, entryNames] of categories) {
     const seen = new Set<string>();
     const parts: string[] = [];
 
-    for (const { href } of entries) {
-      const resolved = path.resolve(ROOT, href);
+    for (const name of entryNames) {
+      const rel = index.exact.get(name) ?? index.normalized.get(normalize(name));
+      if (!rel) {
+        console.warn(`  [${category}] 跳过（未找到文件）：${name}`);
+        continue;
+      }
+
+      const resolved = path.resolve(ROOT, rel);
       if (seen.has(resolved)) continue;
       seen.add(resolved);
 
-      const content = readFileIfExists(resolved);
+      const content = readEntryContent(resolved);
       if (!content) {
-        console.warn(`  [${category}] 跳过（文件不存在）：${href}`);
+        console.warn(`  [${category}] 跳过（读取失败）：${rel}`);
         continue;
       }
 

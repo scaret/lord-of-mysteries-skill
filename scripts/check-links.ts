@@ -2,7 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const SKILL_PATH = path.join(ROOT, "SKILL.md");
+
+const CONTENT_DIRS = [
+  "途径",
+  "神祇",
+  "角色",
+  "势力与组织",
+  "物品",
+  "世界观",
+  "种族",
+];
 
 const LINK_RE = /\[([^\]]+)\]\(([^)]+)\)/g;
 
@@ -32,59 +41,50 @@ function extractInternalLinks(
   return links;
 }
 
-function checkFile(
-  filePath: string,
-  visited: Set<string>,
-  deadLinks: DeadLink[],
-): void {
-  const resolved = path.resolve(filePath);
-  if (visited.has(resolved)) return;
-  visited.add(resolved);
-
-  let content: string;
-  try {
-    content = fs.readFileSync(resolved, "utf-8");
-  } catch {
-    return;
-  }
-
-  const dir = path.dirname(resolved);
-  const links = extractInternalLinks(content);
-
-  for (const { label, href } of links) {
-    const decodedHref = decodeURIComponent(href);
-    const targetPath = path.resolve(dir, decodedHref);
-
-    const isDirectory =
-      decodedHref.endsWith("/") ||
-      (!path.extname(decodedHref) && !decodedHref.includes("."));
-
-    if (isDirectory) {
-      if (!fs.existsSync(targetPath)) {
-        const rel = path.relative(ROOT, resolved);
-        deadLinks.push({ source: rel, target: decodedHref, label });
-      }
-      continue;
-    }
-
-    if (!fs.existsSync(targetPath)) {
-      const rel = path.relative(ROOT, resolved);
-      deadLinks.push({ source: rel, target: decodedHref, label });
-    } else if (targetPath.endsWith(".md")) {
-      checkFile(targetPath, visited, deadLinks);
+function walkMdFiles(dirPath: string, cb: (filePath: string) => void): void {
+  if (!fs.existsSync(dirPath)) return;
+  for (const item of fs.readdirSync(dirPath, { withFileTypes: true })) {
+    const full = path.join(dirPath, item.name);
+    if (item.isDirectory()) {
+      walkMdFiles(full, cb);
+    } else if (item.isFile() && item.name.endsWith(".md")) {
+      cb(full);
     }
   }
 }
 
 function main(): void {
-  console.log("从 SKILL.md 开始递归检测内部链接…\n");
+  console.log("扫描所有内容目录中的 .md 文件…\n");
 
-  const visited = new Set<string>();
   const deadLinks: DeadLink[] = [];
+  let fileCount = 0;
 
-  checkFile(SKILL_PATH, visited, deadLinks);
+  for (const dir of CONTENT_DIRS) {
+    walkMdFiles(path.join(ROOT, dir), (filePath) => {
+      fileCount++;
+      let content: string;
+      try {
+        content = fs.readFileSync(filePath, "utf-8");
+      } catch {
+        return;
+      }
 
-  console.log(`已扫描 ${visited.size} 个文件`);
+      const fileDir = path.dirname(filePath);
+      const links = extractInternalLinks(content);
+
+      for (const { label, href } of links) {
+        const decodedHref = decodeURIComponent(href);
+        const targetPath = path.resolve(fileDir, decodedHref);
+
+        if (!fs.existsSync(targetPath)) {
+          const rel = path.relative(ROOT, filePath);
+          deadLinks.push({ source: rel, target: decodedHref, label });
+        }
+      }
+    });
+  }
+
+  console.log(`已扫描 ${fileCount} 个文件`);
 
   if (deadLinks.length === 0) {
     console.log("未发现死链。");

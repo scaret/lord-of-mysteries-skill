@@ -7,7 +7,7 @@
     "merge-by-category": "tsx scripts/merge-by-category.ts",
     "check-links": "tsx scripts/check-links.ts",
     "update-from-wiki": "tsx scripts/update-from-wiki.ts",
-    "update-one": "tsx scripts/update-from-wiki.ts --file 途径/猎人途径.md"
+    "update-one": "tsx scripts/update-from-wiki.ts --file 世界观/非凡材料.md"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
