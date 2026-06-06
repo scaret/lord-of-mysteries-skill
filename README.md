@@ -11,3 +11,7 @@ npx skills add https://github.com/scaret/lord-of-mysteries-skill
 ```
 
 安装后，当你在 Cursor 中提到诡秘之主相关内容时，AI 助手会自动检索本知识库中的设定资料。
+
+## Download History
+
+[![Download History](https://skill-history.com/chart/scaret/lord-of-mysteries.svg)](https://skill-history.com/scaret/lord-of-mysteries)
